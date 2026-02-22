@@ -46,7 +46,7 @@ impl EventAppConfig {
                     .get_item("port")?
                     .map(|v| v.extract())
                     .transpose()?
-                    .unwrap_or(6379);
+                    .unwrap_or(6380);
 
                 let db: i64 = dict
                     .get_item("db")?

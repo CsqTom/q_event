@@ -1,6 +1,6 @@
 [project]
 name = "q-event"
-version = "0.1.0"
+version = "0.1.0.123344"
 description = "Event-driven application framework with Rust backend"
 readme = "README.md"
 requires-python = ">=3.11"

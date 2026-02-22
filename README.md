@@ -1,3 +1,6 @@
+## 编译
+每次rust新的更改都记得变更pyproject.toml的version值（如 0.1.「时间戳」），必须要记得！！！
+
 - 编译  
   uv run --active maturin build --release
 - 重新安装wheel包  
