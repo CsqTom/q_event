@@ -44,7 +44,7 @@ impl<'a> RedisStream<'a> {
         streams: &[&str],
         count: usize,
         block_ms: usize,
-    ) -> Result<Vec<(String, String, HashMap<String, Vec<u8>>)>, redis::RedisError> {
+    ) -> Result<Vec<(String, String, HashMap<Vec<u8>, Vec<u8>>)>, redis::RedisError> {
         let mut cmd = redis::cmd("XREADGROUP");
         cmd.arg("GROUP").arg(group).arg(consumer);
         
@@ -64,7 +64,7 @@ impl<'a> RedisStream<'a> {
             cmd.arg(">");
         }
         
-        let result: Option<Vec<(String, Vec<(String, HashMap<String, Vec<u8>>)>)>> = 
+        let result: Option<Vec<(String, Vec<(String, HashMap<Vec<u8>, Vec<u8>>)>)>> = 
             cmd.query(self.conn)?;
         
         Ok(result

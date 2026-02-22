@@ -113,13 +113,19 @@ def test_rpc_call(client_app: EventApp):
 
     print("[CLIENT] 测试正确登录...")
     request = UserLoginRequest(username="admin", password="123456")
+    start_time = time.perf_counter()
     response = client_app.get("user.login", request.model_dump(), timeout=5.0)
+    elapsed = (time.perf_counter() - start_time) * 1000
     print(f"[CLIENT] 登录响应: {response}")
+    print(f"[CLIENT] RPC耗时: {elapsed:.2f}ms")
 
     print("\n[CLIENT] 测试错误登录...")
     request = UserLoginRequest(username="admin", password="wrong")
+    start_time = time.perf_counter()
     response = client_app.get("user.login", request.model_dump(), timeout=5.0)
+    elapsed = (time.perf_counter() - start_time) * 1000
     print(f"[CLIENT] 登录响应: {response}")
+    print(f"[CLIENT] RPC耗时: {elapsed:.2f}ms")
 
     print("\n[CLIENT] 测试同步发送邮件...")
     request = SendEmailRequest(
@@ -127,8 +133,32 @@ def test_rpc_call(client_app: EventApp):
         subject="测试邮件",
         template="welcome"
     )
+    start_time = time.perf_counter()
     response = client_app.get("email.send_sync", request.model_dump(), timeout=5.0)
+    elapsed = (time.perf_counter() - start_time) * 1000
     print(f"[CLIENT] 发送邮件响应: {response}")
+    print(f"[CLIENT] RPC耗时: {elapsed:.2f}ms")
+
+
+def test_rpc_performance(client_app: EventApp, count: int = 100):
+    print(f"\n=== RPC 性能测试 ({count}次调用) ===")
+    
+    times = []
+    for i in range(count):
+        request = UserLoginRequest(username="admin", password="123456")
+        start_time = time.perf_counter()
+        response = client_app.get("user.login", request.model_dump(), timeout=5.0)
+        elapsed = (time.perf_counter() - start_time) * 1000
+        times.append(elapsed)
+    
+    avg_time = sum(times) / len(times)
+    min_time = min(times)
+    max_time = max(times)
+    
+    print(f"[CLIENT] 总调用次数: {count}")
+    print(f"[CLIENT] 平均耗时: {avg_time:.2f}ms")
+    print(f"[CLIENT] 最小耗时: {min_time:.2f}ms")
+    print(f"[CLIENT] 最大耗时: {max_time:.2f}ms")
 
 
 def main():
@@ -151,10 +181,14 @@ def main():
         time.sleep(0.5)
 
         test_rpc_call(client_app)
+        
+        test_rpc_performance(client_app, count=50)
 
         print("\n=== 测试完成 ===")
     except Exception as e:
+        import traceback
         print(f"测试异常: {e}")
+        traceback.print_exc()
     finally:
         time.sleep(1)
         server_app.stop()

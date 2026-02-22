@@ -64,6 +64,15 @@ impl EventRouter {
         let handlers = self.rpc_handlers.read();
         handlers.contains_key(event_type)
     }
+
+    pub fn get_all_subscriber_event_types(&self) -> Vec<String> {
+        self.subscribers.iter().map(|entry| entry.key().clone()).collect()
+    }
+
+    pub fn get_all_rpc_event_types(&self) -> Vec<String> {
+        let handlers = self.rpc_handlers.read();
+        handlers.keys().cloned().collect()
+    }
 }
 
 impl Default for EventRouter {

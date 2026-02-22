@@ -97,8 +97,6 @@ class EventApp:
         self._rpc_specs: Dict[str, Dict[str, Any]] = {}
 
         self._executor: Optional[ThreadPoolExecutor] = None
-        self._pubsub_thread: Optional[threading.Thread] = None
-        self._stream_thread: Optional[threading.Thread] = None
         self._running = threading.Event()
         self._running.set()
 
@@ -110,28 +108,6 @@ class EventApp:
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=self.max_workers)
         return self._executor
-
-    def __getstate__(self):
-        state = self.__dict__.copy()
-        state['_core'] = None
-        state['sync_redis'] = None
-        state['_publish_queue'] = None
-        state['_publish_thread'] = None
-        state['_handler_local'] = None
-        state['_executor'] = None
-        state['_pubsub_thread'] = None
-        state['_stream_thread'] = None
-        return state
-
-    def __setstate__(self, state):
-        self.__dict__.update(state)
-        if self.__dict__.get("_publish_queue") is None:
-            self._publish_queue = queue.Queue(maxsize=1000)
-        self._publish_thread = None
-        if self.__dict__.get("_handler_local") is None:
-            self._handler_local = threading.local()
-        self._running = threading.Event()
-        self._running.set()
 
     def _in_handler(self) -> bool:
         return getattr(self._handler_local, "active", False)
@@ -253,8 +229,13 @@ class EventApp:
         self._rpc_specs[event_type] = {"request_model": request_model, "response_model": response_model}
 
         def decorator(func: Callable) -> Callable:
+            def wrapper(data: Any) -> Any:
+                request = self._coerce_model(request_model, data)
+                result = func(request)
+                return self._normalize_payload(result)
+            
             self.rpc_handlers[event_type] = func
-            self._core.register_rpc_handler(event_type, func)
+            self._core.register_rpc_handler(event_type, wrapper)
             return func
 
         return decorator
@@ -265,16 +246,7 @@ class EventApp:
         if self._in_handler():
             self._enqueue_publish(event_type, data)
             return
-        self._init_sync_redis()
-
-        publish_data = {
-            "data": data,
-            "need_response": False,
-            "request_id": None
-        }
-
-        channel_key = self._channel_key(event_type)
-        self.sync_redis.publish(channel_key, serialize_data(publish_data, self.serialization))
+        self._core.publish(event_type, data)
 
     def _publish_worker(self):
         while True:
@@ -312,245 +284,17 @@ class EventApp:
                 self._publish_from_handler(item)
 
     def get(self, event_type: str, data: Any, timeout: float = 10.0) -> Any:
-        self._init_sync_redis()
         self._validate_rpc_request(event_type, data)
         data = self._normalize_payload(data)
-
-        request_id = str(uuid.uuid4())
-        response_key = f"event:response:{request_id}"
-
-        publish_data = {
-            "data": data,
-            "need_response": True,
-            "request_id": request_id,
-            "reply_to": response_key,
-            "timestamp": time.time(),
-            "timeout": timeout
-        }
-
-        stream_key = self._stream_key(event_type)
-
-        self.sync_redis.xadd(stream_key, {"payload": serialize_data(publish_data, self.serialization)})
-
-        blpop_timeout = int(timeout) if timeout >= 1 else 1
-
-        try:
-            result_tuple = self.sync_redis.blpop(response_key, timeout=blpop_timeout)
-        except redis.exceptions.TimeoutError:
-            result_tuple = None
-
-        if not result_tuple:
-            self.sync_redis.delete(response_key)
-            raise TimeoutError(f"RPC调用 {event_type} 超时（{timeout}s）")
-
-        _, payload = result_tuple
-
-        self.sync_redis.delete(response_key)
-
-        result_data = deserialize_data(payload, self.serialization)
-
-        if isinstance(result_data, dict) and "error" in result_data:
-            raise RuntimeError(f"RPC Remote Error: {result_data['error']}")
-        result = result_data.get("data")
+        result = self._core.get(event_type, data, timeout)
         self._validate_rpc_response(event_type, result)
         return result
 
-    def _process_event(self, event_type: str, publish_data: dict):
-        data = publish_data["data"]
-        need_response = publish_data.get("need_response", False)
-        request_id = publish_data.get("request_id")
-        reply_to = publish_data.get("reply_to")
-
-        if need_response:
-            try:
-                self._validate_rpc_request(event_type, data)
-            except EventSchemaError as e:
-                if reply_to:
-                    self.sync_redis.rpush(
-                        reply_to,
-                        serialize_data({"request_id": request_id, "error": str(e)}, self.serialization),
-                    )
-                    self.sync_redis.expire(reply_to, 60)
-                return
-            timestamp = publish_data.get("timestamp")
-            timeout = publish_data.get("timeout")
-
-            if timestamp and timeout:
-                if time.time() - timestamp > timeout:
-                    print(f"RPC请求 {event_type} (ID: {request_id}) 已超时，丢弃处理")
-                    return
-
-            if event_type in self.rpc_handlers:
-                try:
-                    handler = self.rpc_handlers[event_type]
-                    self._handler_local.active = True
-                    try:
-                        result = handler(self._coerce_rpc_request(event_type, data))
-                    finally:
-                        self._handler_local.active = False
-                    self._validate_rpc_response(event_type, result)
-                    if reply_to:
-                        normalized = self._normalize_payload(result)
-                        self.sync_redis.rpush(reply_to, serialize_data({"request_id": request_id, "data": normalized}, self.serialization))
-                        self.sync_redis.expire(reply_to, 60)
-                except Exception as e:
-                    print(f"RPC {event_type} 处理失败: {e}")
-                    if reply_to:
-                        self.sync_redis.rpush(reply_to, serialize_data({"request_id": request_id, "error": str(e)}, self.serialization))
-                        self.sync_redis.expire(reply_to, 60)
-            else:
-                print(f"收到RPC请求 {event_type} 但无处理器")
-        else:
-            if event_type in self.subscribers:
-                try:
-                    self._validate_event_payload(event_type, data)
-                except EventSchemaError as e:
-                    print(f"事件 {event_type} payload 校验失败: {e}")
-                    return
-                for handler in self.subscribers[event_type]:
-                    try:
-                        self._handler_local.active = True
-                        try:
-                            result = handler(self._coerce_event_payload(event_type, data))
-                        finally:
-                            self._handler_local.active = False
-                        self._publish_from_handler(result)
-                    except Exception as e:
-                        print(f"订阅处理器 {handler.__name__} 处理 {event_type} 失败: {e}")
-
-    def _process_event_async_wrapper(self, event_type: str, publish_data: dict):
-        try:
-            self._process_event(event_type, publish_data)
-        except Exception as e:
-            print(f"事件处理异常: {e}")
-
-    def _pubsub_listen_loop(self):
-        if self.sync_redis is None:
-            self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
-
-        channel_keys = [self._channel_key(event_type) for event_type in self.subscribers.keys()]
-        if not channel_keys:
-            return
-
-        pubsub = self.sync_redis.pubsub(ignore_subscribe_messages=True)
-        pubsub.subscribe(*channel_keys)
-
-        print(f"[PubSub] 监听已启动，订阅: {list(self.subscribers.keys())}")
-
-        executor = self._get_executor()
-        futures = []
-
-        while self._running.is_set():
-            try:
-                message = pubsub.get_message(timeout=0.1)
-                if message and message.get("type") == "message":
-                    channel = message.get("channel")
-                    payload = message.get("data")
-                    event_type = self._event_type_from_channel(channel)
-                    if payload:
-                        try:
-                            publish_data = deserialize_data(payload, self.serialization)
-                            future = executor.submit(self._process_event_async_wrapper, event_type, publish_data)
-                            futures.append(future)
-                        except Exception as e:
-                            print(f"PubSub Data process error: {e}")
-
-                futures = [f for f in futures if not f.done()]
-            except Exception as e:
-                print(f"PubSub loop error: {e}")
-
-        pubsub.unsubscribe()
-        pubsub.close()
-
-    def _stream_listen_loop(self):
-        if self.sync_redis is None:
-            self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
-
-        all_events = set(self.rpc_handlers.keys())
-        stream_keys = []
-        for event_type in all_events:
-            stream_key = self._stream_key(event_type)
-            stream_keys.append(stream_key)
-            self._ensure_group(stream_key, start_id="$", reset_last_id=True)
-
-        if not stream_keys:
-            return
-
-        print(f"[Stream] 监听已启动，RPC: {list(all_events)}")
-
-        consumer_name = f"consumer-{multiprocessing.current_process().pid}"
-        executor = self._get_executor()
-        futures = []
-
-        while self._running.is_set():
-            streams = {key: ">" for key in stream_keys}
-            try:
-                messages = self.sync_redis.xreadgroup(
-                    self.consumer_group,
-                    consumer_name,
-                    streams,
-                    count=self.batch_size,
-                    block=self.block_timeout_ms
-                )
-            except redis.exceptions.ResponseError as e:
-                print(f"Redis Read Error: {e}")
-                time.sleep(1)
-                continue
-
-            if not messages:
-                continue
-
-            for stream_key, entries in messages:
-                stream_name = stream_key.decode() if isinstance(stream_key, bytes) else stream_key
-                if stream_name.startswith("event:") and stream_name.endswith(":stream"):
-                    event_type = stream_name[6:-7]
-                else:
-                    event_type = stream_name
-
-                for message_id, fields in entries:
-                    payload = fields.get(b"payload") or fields.get("payload")
-                    if not payload:
-                        self.sync_redis.xack(stream_name, self.consumer_group, message_id)
-                        continue
-
-                    try:
-                        publish_data = deserialize_data(payload, self.serialization)
-                        future = executor.submit(self._process_event_async_wrapper, event_type, publish_data)
-                        futures.append(future)
-                    except Exception as e:
-                        print(f"Data process error: {e}")
-
-                    self.sync_redis.xack(stream_name, self.consumer_group, message_id)
-                    self.sync_redis.xdel(stream_name, message_id)
-
-            futures = [f for f in futures if not f.done()]
-
-    def _listen_loop(self):
-        self._init_sync_redis()
-
-        has_pubsub = bool(self.subscribers)
-        has_stream = bool(self.rpc_handlers)
-
-        if has_pubsub and has_stream:
-            self._pubsub_thread = threading.Thread(target=self._pubsub_listen_loop, daemon=True)
-            self._pubsub_thread.start()
-
-            self._stream_listen_loop()
-        elif has_pubsub:
-            self._pubsub_listen_loop()
-        elif has_stream:
-            self._stream_listen_loop()
-        else:
-            print("无订阅者或RPC处理器，监听未启动")
-
     def run(self, block: bool = True):
-        if block:
-            self._listen_loop()
-        else:
-            listener_thread = threading.Thread(target=self._listen_loop, daemon=True)
-            listener_thread.start()
+        self._core.run(block)
 
     def stop(self):
-        self._running.clear()
-        if self._executor:
-            self._executor.shutdown(wait=False)
+        self._core.stop()
+
+    def is_running(self) -> bool:
+        return self._core.is_running()
