@@ -17,7 +17,7 @@ appendonly no
 dir "e:\\project\\python\\all_try\\try_event_app"
 client-output-buffer-limit pubsub 0 0 0
 ```
-指令 redis-server "e:\project\python\all_try\try_event_app\event_test_py\redis_no_rdb.conf" 
+指令 redis-server "E:/project/python/all_github/q_event/redis_no_rdb.conf"
 
 ## 使用方法
 ### 装饰器示例
@@ -30,6 +30,7 @@ def test_event_handler(event_data):
     print(f"Received event: {event_data}")
 ```
 
+## V1版本
 ### 动态变更示例：
 详细见 example\test_video_stream_redis_server.py
 ```python
@@ -61,3 +62,6 @@ class VideoStreamServer:
                     stream_id=request.id
                 )
 ```
+
+## V2版本
+见 README_V2.md

@@ -1,7 +1,8 @@
 import time
 import threading
 from pydantic import BaseModel
-from q_event_app_redis import EventApp
+# from event_app_redis import EventApp
+from event_app_zeromq import EventApp
 
 
 class UserLoginEvent(BaseModel):
@@ -42,8 +43,8 @@ class SendEmailResponse(BaseModel):
 
 def create_server_app():
     app = EventApp(
-        redis_config={"host": "127.0.0.1", "port": 6380, "db": 0},
-        group_name="event_server"
+        # redis_config={"host": "127.0.0.1", "port": 6380, "db": 0},
+        # group_name="event_server"
     )
 
     @app.subscribe("user.logged_in", UserLoginEvent)
@@ -90,8 +91,8 @@ def create_server_app():
 
 def create_client_app():
     app = EventApp(
-        redis_config={"host": "127.0.0.1", "port": 6380, "db": 0},
-        group_name="event_client"
+        # redis_config={"host": "127.0.0.1", "port": 6380, "db": 0},
+        # group_name="event_client"
     )
     return app
 
@@ -106,6 +107,7 @@ def test_event_publish(client_app: EventApp):
     )
     client_app.publish("user.logged_in", event.model_dump())
     print("[CLIENT] 用户登录事件已发布")
+    time.sleep(0.5)
 
 
 def test_rpc_call(client_app: EventApp):

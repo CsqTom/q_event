@@ -115,6 +115,13 @@ class EventApp:
         self._running = threading.Event()
         self._running.set()
 
+        self._on_start_hooks: List[Callable] = []
+        self._on_stop_hooks: List[Callable] = []
+        self._on_tick_hooks: List[Callable] = []
+        self._on_idle_hooks: List[Callable] = []
+        self._idle_threshold_ms: int = 100
+        self._hook_locks: Dict[str, threading.Lock] = {}
+
     def __getstate__(self):
         state = self.__dict__.copy()
         state["_context"] = None
@@ -131,6 +138,11 @@ class EventApp:
         state["_publish_thread"] = None
         state["_handler_local"] = None
         state["_executor"] = None
+        state["_on_start_hooks"] = []
+        state["_on_stop_hooks"] = []
+        state["_on_tick_hooks"] = []
+        state["_on_idle_hooks"] = []
+        state["_hook_locks"] = {}
         return state
 
     def __setstate__(self, state):
@@ -142,6 +154,18 @@ class EventApp:
             self._handler_local = threading.local()
         self._running = threading.Event()
         self._running.set()
+        if not hasattr(self, '_on_start_hooks'):
+            self._on_start_hooks = []
+        if not hasattr(self, '_on_stop_hooks'):
+            self._on_stop_hooks = []
+        if not hasattr(self, '_on_tick_hooks'):
+            self._on_tick_hooks = []
+        if not hasattr(self, '_on_idle_hooks'):
+            self._on_idle_hooks = []
+        if not hasattr(self, '_idle_threshold_ms'):
+            self._idle_threshold_ms = 100
+        if not hasattr(self, '_hook_locks'):
+            self._hook_locks = {}
 
     def _get_executor(self) -> ThreadPoolExecutor:
         if self._executor is None:
@@ -234,11 +258,11 @@ class EventApp:
 
     def _get_event_push(self) -> zmq.Socket:
         self._init_context()
-        if self._event_push is None:
-            self._event_push = self._context.socket(zmq.PUSH)
-            self._event_push.linger = 0
-            self._event_push.connect(self._event_endpoint())
-        return self._event_push
+        if not hasattr(self._handler_local, 'event_push') or self._handler_local.event_push is None:
+            self._handler_local.event_push = self._context.socket(zmq.PUSH)
+            self._handler_local.event_push.linger = 0
+            self._handler_local.event_push.connect(self._event_endpoint())
+        return self._handler_local.event_push
 
     def _get_async_event_push(self) -> async_zmq.Socket:
         self._init_async_context()
@@ -250,11 +274,11 @@ class EventApp:
 
     def _get_rpc_req(self) -> zmq.Socket:
         self._init_context()
-        if self._rpc_req is None:
-            self._rpc_req = self._context.socket(zmq.REQ)
-            self._rpc_req.linger = 0
-            self._rpc_req.connect(self._rpc_endpoint())
-        return self._rpc_req
+        if not hasattr(self._handler_local, 'rpc_req') or self._handler_local.rpc_req is None:
+            self._handler_local.rpc_req = self._context.socket(zmq.REQ)
+            self._handler_local.rpc_req.linger = 0
+            self._handler_local.rpc_req.connect(self._rpc_endpoint())
+        return self._handler_local.rpc_req
 
     def _get_async_rpc_req(self) -> async_zmq.Socket:
         self._init_async_context()
@@ -293,6 +317,31 @@ class EventApp:
             return func
 
         return decorator
+
+    def on_start(self, func: Callable) -> Callable:
+        self._on_start_hooks.append(func)
+        return func
+
+    def on_stop(self, func: Callable) -> Callable:
+        self._on_stop_hooks.append(func)
+        return func
+
+    def on_tick(self, func: Callable) -> Callable:
+        self._on_tick_hooks.append(func)
+        return func
+
+    def on_idle(self, func: Callable) -> Callable:
+        self._on_idle_hooks.append(func)
+        return func
+
+    def schedule_task(self, func: Callable, *args, **kwargs) -> None:
+        executor = self._get_executor()
+        def _wrapper():
+            try:
+                func(*args, **kwargs)
+            except Exception as e:
+                print(f"scheduled task error: {e}")
+        executor.submit(_wrapper)
 
     def publish(self, event_type: str, data: Any) -> None:
         self._validate_event_payload(event_type, data)
@@ -513,34 +562,47 @@ class EventApp:
                     pass
         return None
 
-    def _listen_loop(self):
+    def _listen_loop_with_hooks(self):
         self._init_context()
         _cleanup_ipc(self._event_endpoint())
-        _cleanup_ipc(self._rpc_endpoint())
         if self._event_pull is None:
             self._event_pull = self._context.socket(zmq.PULL)
             self._event_pull.linger = 0
             self._event_pull.bind(self._event_endpoint())
-        if self._rpc_rep is None:
-            self._rpc_rep = self._context.socket(zmq.REP)
-            self._rpc_rep.linger = 0
-            self._rpc_rep.bind(self._rpc_endpoint())
+
+        has_rpc = bool(self.rpc_handlers)
+        if has_rpc:
+            _cleanup_ipc(self._rpc_endpoint())
+            if self._rpc_rep is None:
+                self._rpc_rep = self._context.socket(zmq.REP)
+                self._rpc_rep.linger = 0
+                self._rpc_rep.bind(self._rpc_endpoint())
+
         print(f"事件监听已启动 (PID: {multiprocessing.current_process().pid})，监听事件: {list(self.subscribers.keys())}")
+        if has_rpc:
+            print(f"RPC 监听已启动: {list(self.rpc_handlers.keys())}")
+
         poller = zmq.Poller()
         poller.register(self._event_pull, zmq.POLLIN)
-        poller.register(self._rpc_rep, zmq.POLLIN)
+        if has_rpc:
+            poller.register(self._rpc_rep, zmq.POLLIN)
         executor = self._get_executor()
         futures = []
+        last_activity_time = time.time()
+
         while self._running.is_set():
+            had_activity = False
             events = dict(poller.poll(self.block_timeout_ms))
             if self._event_pull in events:
+                had_activity = True
                 payload = self._event_pull.recv()
                 publish_data = deserialize_data(payload, self.serialization)
                 event_type = publish_data.get("event_type")
                 if event_type:
                     future = executor.submit(self._process_event_wrapper, event_type, publish_data)
                     futures.append(future)
-            if self._rpc_rep in events:
+            if has_rpc and self._rpc_rep in events:
+                had_activity = True
                 payload = self._rpc_rep.recv()
                 publish_data = deserialize_data(payload, self.serialization)
                 event_type = publish_data.get("event_type")
@@ -549,6 +611,104 @@ class EventApp:
                     response = self._process_event(event_type, publish_data) or response
                 self._rpc_rep.send(serialize_data(response, self.serialization))
             futures = [f for f in futures if not f.done()]
+
+            for hook in self._on_tick_hooks:
+                hook_id = id(hook)
+                if hook_id not in self._hook_locks:
+                    self._hook_locks[hook_id] = threading.Lock()
+                lock = self._hook_locks[hook_id]
+                if lock.acquire(blocking=False):
+                    def _run_tick_hook(h, lk):
+                        try:
+                            h()
+                        except Exception as e:
+                            print(f"on_tick hook error: {e}")
+                        finally:
+                            lk.release()
+                    executor.submit(_run_tick_hook, hook, lock)
+
+            if not had_activity:
+                idle_time_ms = (time.time() - last_activity_time) * 1000
+                if idle_time_ms > self._idle_threshold_ms:
+                    for hook in self._on_idle_hooks:
+                        hook_id = id(hook)
+                        if hook_id not in self._hook_locks:
+                            self._hook_locks[hook_id] = threading.Lock()
+                        lock = self._hook_locks[hook_id]
+                        if lock.acquire(blocking=False):
+                            def _run_idle_hook(h, lk):
+                                try:
+                                    h()
+                                except Exception as e:
+                                    print(f"on_idle hook error: {e}")
+                                finally:
+                                    lk.release()
+                            executor.submit(_run_idle_hook, hook, lock)
+            else:
+                last_activity_time = time.time()
+
+    def _listen_loop(self):
+        has_hooks = bool(self._on_start_hooks or self._on_stop_hooks or self._on_tick_hooks or self._on_idle_hooks)
+
+        for hook in self._on_start_hooks:
+            try:
+                hook()
+            except Exception as e:
+                print(f"on_start hook error: {e}")
+
+        try:
+            if has_hooks:
+                self._listen_loop_with_hooks()
+            else:
+                self._init_context()
+                _cleanup_ipc(self._event_endpoint())
+                if self._event_pull is None:
+                    self._event_pull = self._context.socket(zmq.PULL)
+                    self._event_pull.linger = 0
+                    self._event_pull.bind(self._event_endpoint())
+
+                has_rpc = bool(self.rpc_handlers)
+                if has_rpc:
+                    _cleanup_ipc(self._rpc_endpoint())
+                    if self._rpc_rep is None:
+                        self._rpc_rep = self._context.socket(zmq.REP)
+                        self._rpc_rep.linger = 0
+                        self._rpc_rep.bind(self._rpc_endpoint())
+
+                print(f"事件监听已启动 (PID: {multiprocessing.current_process().pid})，监听事件: {list(self.subscribers.keys())}")
+                if has_rpc:
+                    print(f"RPC 监听已启动: {list(self.rpc_handlers.keys())}")
+
+                poller = zmq.Poller()
+                poller.register(self._event_pull, zmq.POLLIN)
+                if has_rpc:
+                    poller.register(self._rpc_rep, zmq.POLLIN)
+                executor = self._get_executor()
+                futures = []
+                while self._running.is_set():
+                    events = dict(poller.poll(self.block_timeout_ms))
+                    if self._event_pull in events:
+                        payload = self._event_pull.recv()
+                        publish_data = deserialize_data(payload, self.serialization)
+                        event_type = publish_data.get("event_type")
+                        if event_type:
+                            future = executor.submit(self._process_event_wrapper, event_type, publish_data)
+                            futures.append(future)
+                    if has_rpc and self._rpc_rep in events:
+                        payload = self._rpc_rep.recv()
+                        publish_data = deserialize_data(payload, self.serialization)
+                        event_type = publish_data.get("event_type")
+                        response = {"request_id": publish_data.get("request_id"), "error": "invalid request"}
+                        if event_type:
+                            response = self._process_event(event_type, publish_data) or response
+                        self._rpc_rep.send(serialize_data(response, self.serialization))
+                    futures = [f for f in futures if not f.done()]
+        finally:
+            for hook in self._on_stop_hooks:
+                try:
+                    hook()
+                except Exception as e:
+                    print(f"on_stop hook error: {e}")
 
     def _process_event_wrapper(self, event_type: str, publish_data: dict):
         try:
@@ -570,34 +730,93 @@ class EventApp:
             self._executor.shutdown(wait=False)
 
     async def run_async(self):
-        self._init_async_context()
-        _cleanup_ipc(self._event_endpoint())
-        _cleanup_ipc(self._rpc_endpoint())
-        if self._async_event_pull is None:
-            self._async_event_pull = self._async_context.socket(zmq.PULL)
-            self._async_event_pull.linger = 0
-            self._async_event_pull.bind(self._event_endpoint())
-        if self._async_rpc_rep is None:
-            self._async_rpc_rep = self._async_context.socket(zmq.REP)
-            self._async_rpc_rep.linger = 0
-            self._async_rpc_rep.bind(self._rpc_endpoint())
-        print(f"异步事件监听已启动，监听事件: {list(self.subscribers.keys())}")
-        poller = async_zmq.Poller()
-        poller.register(self._async_event_pull, zmq.POLLIN)
-        poller.register(self._async_rpc_rep, zmq.POLLIN)
-        while True:
-            events = dict(await poller.poll(self.block_timeout_ms))
-            if self._async_event_pull in events:
-                payload = await self._async_event_pull.recv()
-                publish_data = deserialize_data(payload, self.serialization)
-                event_type = publish_data.get("event_type")
-                if event_type:
-                    await self._process_event_async(event_type, publish_data)
-            if self._async_rpc_rep in events:
-                payload = await self._async_rpc_rep.recv()
-                publish_data = deserialize_data(payload, self.serialization)
-                event_type = publish_data.get("event_type")
-                response = {"request_id": publish_data.get("request_id"), "error": "invalid request"}
-                if event_type:
-                    response = await self._process_event_async(event_type, publish_data) or response
-                await self._async_rpc_rep.send(serialize_data(response, self.serialization))
+        has_hooks = bool(self._on_start_hooks or self._on_stop_hooks or self._on_tick_hooks or self._on_idle_hooks)
+
+        for hook in self._on_start_hooks:
+            try:
+                if asyncio.iscoroutinefunction(hook):
+                    await hook()
+                else:
+                    hook()
+            except Exception as e:
+                print(f"on_start hook error: {e}")
+
+        try:
+            self._init_async_context()
+            _cleanup_ipc(self._event_endpoint())
+            if self._async_event_pull is None:
+                self._async_event_pull = self._async_context.socket(zmq.PULL)
+                self._async_event_pull.linger = 0
+                self._async_event_pull.bind(self._event_endpoint())
+
+            has_rpc = bool(self.rpc_handlers)
+            if has_rpc:
+                _cleanup_ipc(self._rpc_endpoint())
+                if self._async_rpc_rep is None:
+                    self._async_rpc_rep = self._async_context.socket(zmq.REP)
+                    self._async_rpc_rep.linger = 0
+                    self._async_rpc_rep.bind(self._rpc_endpoint())
+
+            print(f"异步事件监听已启动，监听事件: {list(self.subscribers.keys())}")
+            if has_rpc:
+                print(f"异步 RPC 监听已启动: {list(self.rpc_handlers.keys())}")
+
+            poller = async_zmq.Poller()
+            poller.register(self._async_event_pull, zmq.POLLIN)
+            if has_rpc:
+                poller.register(self._async_rpc_rep, zmq.POLLIN)
+
+            last_activity_time = time.time()
+
+            while True:
+                had_activity = False
+                events = dict(await poller.poll(self.block_timeout_ms))
+                if self._async_event_pull in events:
+                    had_activity = True
+                    payload = await self._async_event_pull.recv()
+                    publish_data = deserialize_data(payload, self.serialization)
+                    event_type = publish_data.get("event_type")
+                    if event_type:
+                        await self._process_event_async(event_type, publish_data)
+                if has_rpc and self._async_rpc_rep in events:
+                    had_activity = True
+                    payload = await self._async_rpc_rep.recv()
+                    publish_data = deserialize_data(payload, self.serialization)
+                    event_type = publish_data.get("event_type")
+                    response = {"request_id": publish_data.get("request_id"), "error": "invalid request"}
+                    if event_type:
+                        response = await self._process_event_async(event_type, publish_data) or response
+                    await self._async_rpc_rep.send(serialize_data(response, self.serialization))
+
+                if has_hooks:
+                    for hook in self._on_tick_hooks:
+                        try:
+                            if asyncio.iscoroutinefunction(hook):
+                                await hook()
+                            else:
+                                hook()
+                        except Exception as e:
+                            print(f"on_tick hook error: {e}")
+
+                    if not had_activity:
+                        idle_time_ms = (time.time() - last_activity_time) * 1000
+                        if idle_time_ms > self._idle_threshold_ms:
+                            for hook in self._on_idle_hooks:
+                                try:
+                                    if asyncio.iscoroutinefunction(hook):
+                                        await hook()
+                                    else:
+                                        hook()
+                                except Exception as e:
+                                    print(f"on_idle hook error: {e}")
+                    else:
+                        last_activity_time = time.time()
+        finally:
+            for hook in self._on_stop_hooks:
+                try:
+                    if asyncio.iscoroutinefunction(hook):
+                        await hook()
+                    else:
+                        hook()
+                except Exception as e:
+                    print(f"on_stop hook error: {e}")

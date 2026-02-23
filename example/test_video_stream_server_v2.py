@@ -1,11 +1,11 @@
 import time
 import threading
 from pydantic import BaseModel
-from event_app_v2 import EventServer, EventClient
+from event_app_r2 import EventServer, EventClient
 
 import q_stream
 
-class InfoRequest(BaseModel):
+class ClientInfoRequest(BaseModel):
     who: str
 
 class InfoResponse(BaseModel):
@@ -83,7 +83,7 @@ def handle_stream_open(request: StreamOpenRequest) -> StreamOpenResponse:
 def handle_stream_close(request: StreamCloseRequest) -> StreamCloseResponse:
     with _lock:
         client = EventClient()
-        info = client.call("client_info", InfoRequest(who="server"))
+        info = client.call("client_info", ClientInfoRequest(who="server"))
         print(f"[Server] 收到客户端 {info} 的关闭请求")
 
         if request.id in pending_streams:

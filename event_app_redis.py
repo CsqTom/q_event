@@ -108,6 +108,7 @@ class EventApp:
         self._on_tick_hooks: List[Callable] = []
         self._on_idle_hooks: List[Callable] = []
         self._idle_threshold_ms: int = 100
+        self._hook_locks: Dict[str, threading.Lock] = {}
 
     def _init_sync_redis(self):
         if self.sync_redis is None:
@@ -133,6 +134,7 @@ class EventApp:
         state['_on_stop_hooks'] = []
         state['_on_tick_hooks'] = []
         state['_on_idle_hooks'] = []
+        state['_hook_locks'] = {}
         return state
 
     def __setstate__(self, state):
@@ -154,6 +156,8 @@ class EventApp:
             self._on_idle_hooks = []
         if not hasattr(self, '_idle_threshold_ms'):
             self._idle_threshold_ms = 100
+        if not hasattr(self, '_hook_locks'):
+            self._hook_locks = {}
 
     def _in_handler(self) -> bool:
         return getattr(self._handler_local, "active", False)
@@ -295,6 +299,20 @@ class EventApp:
         self._on_idle_hooks.append(func)
         return func
 
+    def schedule_task(self, func: Callable, *args, **kwargs) -> None:
+        executor = self._get_executor()
+        print(f"=== SCHEDULE_TASK_CALLED: {func.__name__} ===", flush=True)
+        def _wrapper():
+            try:
+                print(f"[DEBUG] schedule_task 开始执行: {func.__name__}", flush=True)
+                func(*args, **kwargs)
+                print(f"[DEBUG] schedule_task 执行完成: {func.__name__}", flush=True)
+            except Exception as e:
+                import traceback
+                print(f"scheduled task error: {e}", flush=True)
+                traceback.print_exc()
+        executor.submit(_wrapper)
+
     def publish(self, event_type: str, data: Any) -> None:
         self._validate_event_payload(event_type, data)
         data = self._normalize_payload(data)
@@ -381,6 +399,7 @@ class EventApp:
 
         stream_key = self._stream_key(event_type)
 
+        print(f"[DEBUG] 客户端发送 RPC 请求: {event_type}, request_id={request_id}")
         self.sync_redis.xadd(stream_key, {"payload": serialize_data(publish_data, self.serialization)})
 
         blpop_timeout = int(timeout) if timeout >= 1 else 1
@@ -475,6 +494,7 @@ class EventApp:
         reply_to = publish_data.get("reply_to")
 
         if need_response:
+            print(f"[DEBUG] 服务端收到 RPC 请求: {event_type}, request_id={request_id}")
             try:
                 self._validate_rpc_request(event_type, data)
             except EventSchemaError as e:
@@ -658,22 +678,19 @@ class EventApp:
         if not hasattr(self, '_stream_consumer_name'):
             self._stream_consumer_name = f"consumer-{multiprocessing.current_process().pid}"
 
-        for event_type in all_events:
-            stream_key = self._stream_key(event_type)
-            try:
-                self._ensure_group(stream_key, start_id="$", reset_last_id=True)
-            except Exception:
-                pass
-
         streams = {key: ">" for key in stream_keys}
+        print(f"[DEBUG] _stream_listen_once 等待消息, streams={list(streams.keys())}", flush=True)
         try:
             messages = self.sync_redis.xreadgroup(
                 self.consumer_group,
                 self._stream_consumer_name,
                 streams,
                 count=self.batch_size,
-                block=1
+                block=5
             )
+            print(f"[DEBUG] _stream_listen_once 收到: {len(messages) if messages else 0} 个消息", flush=True)
+            if messages:
+                print(f"[DEBUG] _stream_listen_once 收到消息: {len(messages)} 个 stream", flush=True)
         except redis.exceptions.ResponseError as e:
             print(f"Redis Read Error: {e}")
             return False
@@ -826,7 +843,7 @@ class EventApp:
             all_events = set(self.rpc_handlers.keys())
             for event_type in all_events:
                 stream_key = self._stream_key(event_type)
-                self._ensure_group(stream_key, start_id="$", reset_last_id=True)
+                self._ensure_group(stream_key, start_id="0", reset_last_id=False)
             print(f"[Stream] 监听已启动，RPC: {list(all_events)}")
 
         last_activity_time = time.time()
@@ -843,19 +860,33 @@ class EventApp:
                     had_activity = True
 
             for hook in self._on_tick_hooks:
-                try:
-                    hook()
-                except Exception as e:
-                    print(f"on_tick hook error: {e}")
+                hook_id = id(hook)
+                if hook_id not in self._hook_locks:
+                    self._hook_locks[hook_id] = threading.Lock()
+                lock = self._hook_locks[hook_id]
+                if lock.acquire(blocking=False):
+                    try:
+                        hook()
+                    except Exception as e:
+                        print(f"on_tick hook error: {e}")
+                    finally:
+                        lock.release()
 
             if not had_activity:
                 idle_time_ms = (time.time() - last_activity_time) * 1000
                 if idle_time_ms > self._idle_threshold_ms:
                     for hook in self._on_idle_hooks:
-                        try:
-                            hook()
-                        except Exception as e:
-                            print(f"on_idle hook error: {e}")
+                        hook_id = id(hook)
+                        if hook_id not in self._hook_locks:
+                            self._hook_locks[hook_id] = threading.Lock()
+                        lock = self._hook_locks[hook_id]
+                        if lock.acquire(blocking=False):
+                            try:
+                                hook()
+                            except Exception as e:
+                                print(f"on_idle hook error: {e}")
+                            finally:
+                                lock.release()
             else:
                 last_activity_time = time.time()
 
@@ -996,3 +1027,7 @@ class EventApp:
 
                     await self.async_redis.xack(stream_name, self.consumer_group, message_id)
                     await self.async_redis.xdel(stream_name, message_id)
+
+
+SyncClient = SyncRedisClient
+AsyncClient = AsyncRedisClient

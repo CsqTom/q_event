@@ -1,7 +1,7 @@
 import time
 import threading
 from pydantic import BaseModel
-from event_app_v2 import EventClient, EventServer
+from event_app_r2 import EventClient, EventServer
 
 
 class StreamOpenRequest(BaseModel):
