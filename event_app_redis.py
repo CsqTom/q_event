@@ -103,6 +103,12 @@ class EventApp:
         self._running = threading.Event()
         self._running.set()
 
+        self._on_start_hooks: List[Callable] = []
+        self._on_stop_hooks: List[Callable] = []
+        self._on_tick_hooks: List[Callable] = []
+        self._on_idle_hooks: List[Callable] = []
+        self._idle_threshold_ms: int = 100
+
     def _init_sync_redis(self):
         if self.sync_redis is None:
             self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
@@ -122,6 +128,11 @@ class EventApp:
         state['_executor'] = None
         state['_pubsub_thread'] = None
         state['_stream_thread'] = None
+        state['_pubsub'] = None
+        state['_on_start_hooks'] = []
+        state['_on_stop_hooks'] = []
+        state['_on_tick_hooks'] = []
+        state['_on_idle_hooks'] = []
         return state
 
     def __setstate__(self, state):
@@ -133,6 +144,16 @@ class EventApp:
             self._handler_local = threading.local()
         self._running = threading.Event()
         self._running.set()
+        if not hasattr(self, '_on_start_hooks'):
+            self._on_start_hooks = []
+        if not hasattr(self, '_on_stop_hooks'):
+            self._on_stop_hooks = []
+        if not hasattr(self, '_on_tick_hooks'):
+            self._on_tick_hooks = []
+        if not hasattr(self, '_on_idle_hooks'):
+            self._on_idle_hooks = []
+        if not hasattr(self, '_idle_threshold_ms'):
+            self._idle_threshold_ms = 100
 
     def _in_handler(self) -> bool:
         return getattr(self._handler_local, "active", False)
@@ -257,6 +278,22 @@ class EventApp:
             return func
 
         return decorator
+
+    def on_start(self, func: Callable) -> Callable:
+        self._on_start_hooks.append(func)
+        return func
+
+    def on_stop(self, func: Callable) -> Callable:
+        self._on_stop_hooks.append(func)
+        return func
+
+    def on_tick(self, func: Callable) -> Callable:
+        self._on_tick_hooks.append(func)
+        return func
+
+    def on_idle(self, func: Callable) -> Callable:
+        self._on_idle_hooks.append(func)
+        return func
 
     def publish(self, event_type: str, data: Any) -> None:
         self._validate_event_payload(event_type, data)
@@ -572,6 +609,106 @@ class EventApp:
                     except Exception as e:
                         print(f"Async 订阅处理器 {handler.__name__} 处理 {event_type} 失败: {e}")
 
+    def _pubsub_listen_once(self) -> bool:
+        had_activity = False
+        if self.sync_redis is None:
+            self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
+
+        channel_keys = [self._channel_key(event_type) for event_type in self.subscribers.keys()]
+        if not channel_keys:
+            return False
+
+        if not hasattr(self, '_pubsub') or self._pubsub is None:
+            self._pubsub = self.sync_redis.pubsub(ignore_subscribe_messages=True)
+            self._pubsub.subscribe(*channel_keys)
+
+        for _ in range(10):
+            try:
+                message = self._pubsub.get_message(timeout=0.01)
+                if message and message.get("type") == "message":
+                    channel = message.get("channel")
+                    payload = message.get("data")
+                    event_type = self._event_type_from_channel(channel)
+                    if payload:
+                        try:
+                            publish_data = deserialize_data(payload, self.serialization)
+                            self._process_event(event_type, publish_data)
+                            had_activity = True
+                        except Exception as e:
+                            print(f"PubSub Data process error: {e}")
+                else:
+                    break
+            except Exception as e:
+                print(f"PubSub listen once error: {e}")
+                break
+
+        return had_activity
+
+    def _stream_listen_once(self) -> bool:
+        had_activity = False
+        if self.sync_redis is None:
+            self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
+
+        all_events = set(self.rpc_handlers.keys())
+        stream_keys = [self._stream_key(event_type) for event_type in all_events]
+
+        if not stream_keys:
+            return False
+
+        if not hasattr(self, '_stream_consumer_name'):
+            self._stream_consumer_name = f"consumer-{multiprocessing.current_process().pid}"
+
+        for event_type in all_events:
+            stream_key = self._stream_key(event_type)
+            try:
+                self._ensure_group(stream_key, start_id="$", reset_last_id=True)
+            except Exception:
+                pass
+
+        streams = {key: ">" for key in stream_keys}
+        try:
+            messages = self.sync_redis.xreadgroup(
+                self.consumer_group,
+                self._stream_consumer_name,
+                streams,
+                count=self.batch_size,
+                block=1
+            )
+        except redis.exceptions.ResponseError as e:
+            print(f"Redis Read Error: {e}")
+            return False
+        except Exception as e:
+            print(f"Stream listen once error: {e}")
+            return False
+
+        if not messages:
+            return False
+
+        for stream_key, entries in messages:
+            stream_name = stream_key.decode() if isinstance(stream_key, bytes) else stream_key
+            if stream_name.startswith("event:") and stream_name.endswith(":stream"):
+                event_type = stream_name[6:-7]
+            else:
+                event_type = stream_name
+
+            for message_id, fields in entries:
+                payload = fields.get(b"payload") or fields.get("payload")
+                if not payload:
+                    self.sync_redis.xack(stream_name, self.consumer_group, message_id)
+                    continue
+
+                try:
+                    publish_data = deserialize_data(payload, self.serialization)
+                    self._process_event(event_type, publish_data)
+                    had_activity = True
+                except Exception as e:
+                    print(f"Data process error: {e}")
+
+                self.sync_redis.xack(stream_name, self.consumer_group, message_id)
+                self.sync_redis.xdel(stream_name, message_id)
+
+        return had_activity
+
     def _pubsub_listen_loop(self):
         if self.sync_redis is None:
             self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
@@ -673,23 +810,94 @@ class EventApp:
 
             futures = [f for f in futures if not f.done()]
 
-    def _listen_loop(self):
+    def _listen_loop_with_hooks(self):
         self._init_sync_redis()
 
         has_pubsub = bool(self.subscribers)
         has_stream = bool(self.rpc_handlers)
 
-        if has_pubsub and has_stream:
-            self._pubsub_thread = threading.Thread(target=self._pubsub_listen_loop, daemon=True)
-            self._pubsub_thread.start()
+        if has_pubsub:
+            channel_keys = [self._channel_key(event_type) for event_type in self.subscribers.keys()]
+            self._pubsub = self.sync_redis.pubsub(ignore_subscribe_messages=True)
+            self._pubsub.subscribe(*channel_keys)
+            print(f"[PubSub] 监听已启动，订阅: {list(self.subscribers.keys())}")
 
-            self._stream_listen_loop()
-        elif has_pubsub:
-            self._pubsub_listen_loop()
-        elif has_stream:
-            self._stream_listen_loop()
-        else:
-            print("无订阅者或RPC处理器，监听未启动")
+        if has_stream:
+            all_events = set(self.rpc_handlers.keys())
+            for event_type in all_events:
+                stream_key = self._stream_key(event_type)
+                self._ensure_group(stream_key, start_id="$", reset_last_id=True)
+            print(f"[Stream] 监听已启动，RPC: {list(all_events)}")
+
+        last_activity_time = time.time()
+
+        while self._running.is_set():
+            had_activity = False
+
+            if has_pubsub:
+                if self._pubsub_listen_once():
+                    had_activity = True
+
+            if has_stream:
+                if self._stream_listen_once():
+                    had_activity = True
+
+            for hook in self._on_tick_hooks:
+                try:
+                    hook()
+                except Exception as e:
+                    print(f"on_tick hook error: {e}")
+
+            if not had_activity:
+                idle_time_ms = (time.time() - last_activity_time) * 1000
+                if idle_time_ms > self._idle_threshold_ms:
+                    for hook in self._on_idle_hooks:
+                        try:
+                            hook()
+                        except Exception as e:
+                            print(f"on_idle hook error: {e}")
+            else:
+                last_activity_time = time.time()
+
+        if hasattr(self, '_pubsub') and self._pubsub:
+            self._pubsub.unsubscribe()
+            self._pubsub.close()
+
+    def _listen_loop(self):
+        has_hooks = bool(self._on_start_hooks or self._on_stop_hooks or self._on_tick_hooks or self._on_idle_hooks)
+
+        for hook in self._on_start_hooks:
+            try:
+                hook()
+            except Exception as e:
+                print(f"on_start hook error: {e}")
+
+        try:
+            if has_hooks:
+                self._listen_loop_with_hooks()
+            else:
+                self._init_sync_redis()
+
+                has_pubsub = bool(self.subscribers)
+                has_stream = bool(self.rpc_handlers)
+
+                if has_pubsub and has_stream:
+                    self._pubsub_thread = threading.Thread(target=self._pubsub_listen_loop, daemon=True)
+                    self._pubsub_thread.start()
+
+                    self._stream_listen_loop()
+                elif has_pubsub:
+                    self._pubsub_listen_loop()
+                elif has_stream:
+                    self._stream_listen_loop()
+                else:
+                    print("无订阅者或RPC处理器，监听未启动")
+        finally:
+            for hook in self._on_stop_hooks:
+                try:
+                    hook()
+                except Exception as e:
+                    print(f"on_stop hook error: {e}")
 
     def run(self, block: bool = True):
         if block:
