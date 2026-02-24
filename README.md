@@ -65,3 +65,11 @@ class VideoStreamServer:
 
 ## V2版本
 见 README_V2.md
+
+## 高频场景可以使用二进制消息
+字段 大小 说明 
+\x01 1B 二进制消息标识 
+meta_len 4B (uint32) 
+meta 数据长度 
+meta variable 序列化的元数据 
+binary_payload variable 二进制帧数据

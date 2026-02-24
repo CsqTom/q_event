@@ -100,6 +100,45 @@ class EventApp:
         self._running = threading.Event()
         self._running.set()
 
+        self._on_start_hooks: List[Callable] = []
+        self._on_stop_hooks: List[Callable] = []
+        self._on_tick_hooks: List[Callable] = []
+        self._on_idle_hooks: List[Callable] = []
+        self._idle_threshold_ms: int = 100
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state['sync_redis'] = None
+        state['_publish_queue'] = None
+        state['_publish_thread'] = None
+        state['_handler_local'] = None
+        state['_executor'] = None
+        state['_on_start_hooks'] = []
+        state['_on_stop_hooks'] = []
+        state['_on_tick_hooks'] = []
+        state['_on_idle_hooks'] = []
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        if self.__dict__.get("_publish_queue") is None:
+            self._publish_queue = queue.Queue(maxsize=1000)
+        self._publish_thread = None
+        if self.__dict__.get("_handler_local") is None:
+            self._handler_local = threading.local()
+        self._running = threading.Event()
+        self._running.set()
+        if not hasattr(self, '_on_start_hooks'):
+            self._on_start_hooks = []
+        if not hasattr(self, '_on_stop_hooks'):
+            self._on_stop_hooks = []
+        if not hasattr(self, '_on_tick_hooks'):
+            self._on_tick_hooks = []
+        if not hasattr(self, '_on_idle_hooks'):
+            self._on_idle_hooks = []
+        if not hasattr(self, '_idle_threshold_ms'):
+            self._idle_threshold_ms = 100
+
     def _init_sync_redis(self):
         if self.sync_redis is None:
             self.sync_redis = SyncRedisClient.get_instance(self.redis_config)
@@ -240,6 +279,33 @@ class EventApp:
 
         return decorator
 
+    def on_start(self, func: Callable) -> Callable:
+        self._on_start_hooks.append(func)
+        self._core.register_on_start(func)
+        return func
+
+    def on_stop(self, func: Callable) -> Callable:
+        self._on_stop_hooks.append(func)
+        self._core.register_on_stop(func)
+        return func
+
+    def on_tick(self, func: Callable) -> Callable:
+        self._on_tick_hooks.append(func)
+        self._core.register_on_tick(func)
+        return func
+
+    def on_idle(self, func: Callable) -> Callable:
+        self._on_idle_hooks.append(func)
+        self._core.register_on_idle(func)
+        return func
+
+    def set_idle_threshold_ms(self, threshold: int) -> None:
+        self._idle_threshold_ms = threshold
+        self._core.set_idle_threshold_ms(threshold)
+
+    def get_idle_threshold_ms(self) -> int:
+        return self._core.get_idle_threshold_ms()
+
     def publish(self, event_type: str, data: Any) -> None:
         self._validate_event_payload(event_type, data)
         data = self._normalize_payload(data)
@@ -298,3 +364,6 @@ class EventApp:
 
     def is_running(self) -> bool:
         return self._core.is_running()
+
+SyncClient = SyncRedisClient
+AsyncClient = SyncRedisClient

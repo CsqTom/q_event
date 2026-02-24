@@ -1,12 +1,16 @@
 [project]
 name = "q-event"
-version = "0.1.1771764000"
+version = "0.1.1771764304"
 description = "Event-driven application framework with Rust backend"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "maturin>=1.12.4",
     "msgpack>=1.0.0",
+    "msgpack-numpy>=0.4.8",
+    "pip>=26.0.1",
+    "pydantic>=2.12.5",
+    "zmq>=0.0.0",
 ]
 
 [build-system]

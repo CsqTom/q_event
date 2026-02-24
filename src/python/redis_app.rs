@@ -1,11 +1,12 @@
 use crate::core::EventRouter;
 use crate::serialization::{deserialize_data, serialize_data, SerializationMethod};
-use crate::transport::redis::{RedisConfig, RedisConnectionPool};
+use crate::transport::redis::RedisConnectionPool;
 use pyo3::prelude::*;
 use std::sync::Arc;
 use parking_lot::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use std::collections::HashMap;
+use std::thread;
 
 #[pyclass]
 pub struct EventAppCore {
@@ -14,6 +15,11 @@ pub struct EventAppCore {
     router: Arc<EventRouter>,
     serialization: SerializationMethod,
     running: Arc<RwLock<bool>>,
+    on_start_hooks: Arc<RwLock<Vec<Py<PyAny>>>>,
+    on_stop_hooks: Arc<RwLock<Vec<Py<PyAny>>>>,
+    on_tick_hooks: Arc<RwLock<Vec<Py<PyAny>>>>,
+    on_idle_hooks: Arc<RwLock<Vec<Py<PyAny>>>>,
+    idle_threshold_ms: Arc<RwLock<u64>>,
 }
 
 #[pymethods]
@@ -45,6 +51,11 @@ impl EventAppCore {
             router: Arc::new(EventRouter::new()),
             serialization,
             running: Arc::new(RwLock::new(false)),
+            on_start_hooks: Arc::new(RwLock::new(Vec::new())),
+            on_stop_hooks: Arc::new(RwLock::new(Vec::new())),
+            on_tick_hooks: Arc::new(RwLock::new(Vec::new())),
+            on_idle_hooks: Arc::new(RwLock::new(Vec::new())),
+            idle_threshold_ms: Arc::new(RwLock::new(100)),
         })
     }
 
@@ -54,6 +65,37 @@ impl EventAppCore {
 
     fn register_rpc_handler(&self, event_type: &str, callback: Py<PyAny>) {
         self.router.register_rpc_handler(event_type, callback);
+    }
+
+    fn register_on_start(&self, callback: Py<PyAny>) {
+        self.on_start_hooks.write().push(callback);
+    }
+
+    fn register_on_stop(&self, callback: Py<PyAny>) {
+        self.on_stop_hooks.write().push(callback);
+    }
+
+    fn register_on_tick(&self, callback: Py<PyAny>) {
+        self.on_tick_hooks.write().push(callback);
+    }
+
+    fn register_on_idle(&self, callback: Py<PyAny>) {
+        self.on_idle_hooks.write().push(callback);
+    }
+
+    fn set_idle_threshold_ms(&self, threshold: u64) {
+        *self.idle_threshold_ms.write() = threshold;
+    }
+
+    fn get_idle_threshold_ms(&self) -> u64 {
+        *self.idle_threshold_ms.read()
+    }
+
+    fn clear_hooks(&self) {
+        self.on_start_hooks.write().clear();
+        self.on_stop_hooks.write().clear();
+        self.on_tick_hooks.write().clear();
+        self.on_idle_hooks.write().clear();
     }
 
     fn publish(&self, py: Python, event_type: &str, data: Bound<'_, PyAny>) -> PyResult<()> {
@@ -161,7 +203,6 @@ impl EventAppCore {
             .unwrap_or_default();
         
         let result = deserialize_data(py, &result_bytes, self.serialization)?;
-        // println!("[Rust] get: 总耗时 {:?}", start.elapsed());
         Ok(result)
     }
 
@@ -195,8 +236,15 @@ impl EventAppCore {
         let router = Arc::clone(&self.router);
         let running = Arc::clone(&self.running);
 
+        let on_start: Vec<Py<PyAny>> = self.on_start_hooks.read().iter().map(|h| h.clone_ref(py)).collect();
+        let on_stop: Vec<Py<PyAny>> = self.on_stop_hooks.read().iter().map(|h| h.clone_ref(py)).collect();
+        let on_tick: Vec<Py<PyAny>> = self.on_tick_hooks.read().iter().map(|h| h.clone_ref(py)).collect();
+        let on_idle: Vec<Py<PyAny>> = self.on_idle_hooks.read().iter().map(|h| h.clone_ref(py)).collect();
+        let idle_threshold = *self.idle_threshold_ms.read();
+
         let subscriber_event_types: Vec<String> = router.get_all_subscriber_event_types();
         let rpc_event_types: Vec<String> = router.get_all_rpc_event_types();
+        let redis_url = self.config.redis_config.to_url();
 
         if block {
             py.allow_threads(|| {
@@ -210,15 +258,22 @@ impl EventAppCore {
                     &running,
                     &subscriber_event_types,
                     &rpc_event_types,
+                    &on_start,
+                    &on_stop,
+                    &on_tick,
+                    &on_idle,
+                    idle_threshold,
+                    &redis_url,
                 );
             });
         } else {
             let pool_clone = pool.clone();
             let group_name = group_name.clone();
             let router = Arc::clone(&router);
-            let running = Arc::clone(&running);
+            let running = Arc::clone(&self.running);
             let subscriber_event_types = subscriber_event_types.clone();
             let rpc_event_types = rpc_event_types.clone();
+            let redis_url = redis_url.clone();
 
             std::thread::spawn(move || {
                 let _ = Self::run_loop_blocking(
@@ -231,6 +286,12 @@ impl EventAppCore {
                     &running,
                     &subscriber_event_types,
                     &rpc_event_types,
+                    &on_start,
+                    &on_stop,
+                    &on_tick,
+                    &on_idle,
+                    idle_threshold,
+                    &redis_url,
                 );
             });
         }
@@ -268,6 +329,14 @@ impl EventAppCore {
         Ok(pool)
     }
 
+    fn call_hooks(py: Python, hooks: &[Py<PyAny>]) {
+        for hook in hooks {
+            if let Err(e) = hook.call0(py) {
+                eprintln!("Hook error: {}", e);
+            }
+        }
+    }
+
     fn run_loop_blocking(
         pool: &RedisConnectionPool,
         group_name: &str,
@@ -276,9 +345,21 @@ impl EventAppCore {
         serialization: SerializationMethod,
         router: &Arc<EventRouter>,
         running: &Arc<RwLock<bool>>,
-        _subscriber_event_types: &[String],
+        subscriber_event_types: &[String],
         rpc_event_types: &[String],
+        on_start: &[Py<PyAny>],
+        on_stop: &[Py<PyAny>],
+        on_tick: &[Py<PyAny>],
+        on_idle: &[Py<PyAny>],
+        idle_threshold: u64,
+        redis_url: &str,
     ) -> PyResult<()> {
+        let has_hooks = !on_start.is_empty() || !on_stop.is_empty() || !on_tick.is_empty() || !on_idle.is_empty();
+
+        Python::with_gil(|py| {
+            Self::call_hooks(py, on_start);
+        });
+
         let mut conn = pool.get()
             .map_err(|e| crate::python::errors::ConnectionError::new_err(e.to_string()))?;
 
@@ -298,11 +379,94 @@ impl EventAppCore {
         }
 
         let consumer_name = format!("consumer-{:?}", std::thread::current().id());
+        let mut last_activity_time = Instant::now();
+
+        let subscriber_channels: Vec<String> = subscriber_event_types
+            .iter()
+            .map(|et| format!("event:{}:channel", et))
+            .collect();
+
+        let subscriber_running = Arc::clone(running);
+        let subscriber_router = Arc::clone(router);
+        let subscriber_serialization = serialization;
+        let redis_url = redis_url.to_string();
+
+        let subscriber_thread = if !subscriber_channels.is_empty() {
+            let channels = subscriber_channels.clone();
+            Some(thread::spawn(move || {
+                let client = redis::Client::open(redis_url.as_str()).ok();
+                if let Some(client) = client {
+                    if let Ok(mut conn) = client.get_connection() {
+                        let _ = conn.set_read_timeout(Some(Duration::from_millis(100)));
+                        
+                        let channel_args: Vec<&str> = channels.iter().map(|s| s.as_str()).collect();
+                        
+                        let _: () = redis::cmd("SUBSCRIBE")
+                            .arg(&channel_args)
+                            .query(&mut conn)
+                            .unwrap_or(());
+                        
+                        eprintln!("[Rust] Subscriber thread started, channels: {:?}", channels);
+                        
+                        let mut pubsub = conn.as_pubsub();
+                        
+                        loop {
+                            if !*subscriber_running.read() {
+                                break;
+                            }
+                            
+                            match pubsub.get_message() {
+                                Ok(msg) => {
+                                    if let Ok(channel) = msg.get_channel::<String>() {
+                                        if let Ok(payload) = msg.get_payload::<Vec<u8>>() {
+                                            if !payload.is_empty() {
+                                                if let Ok(publish_data) = serde_json::from_slice::<serde_json::Value>(&payload) {
+                                                    let data_b64 = publish_data.get("data")
+                                                        .and_then(|v| v.as_str())
+                                                        .unwrap_or_default();
+                                                    
+                                                    if !data_b64.is_empty() {
+                                                        let data = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, data_b64)
+                                                            .unwrap_or_default();
+                                                        
+                                                        let event_type = if channel.starts_with("event:") && channel.ends_with(":channel") {
+                                                            &channel[6..channel.len()-8]
+                                                        } else {
+                                                            &channel
+                                                        };
+                                                        
+                                                        Python::with_gil(|py| {
+                                                            if let Some(handlers) = subscriber_router.get_subscribers(py, event_type) {
+                                                                if let Ok(arg) = deserialize_data(py, &data, subscriber_serialization) {
+                                                                    for handler in handlers {
+                                                                        let _ = handler.call1(py, (arg.clone_ref(py),));
+                                                                    }
+                                                                }
+                                                            }
+                                                        });
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                }
+                            }
+                        }
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         loop {
             if !*running.read() {
                 break;
             }
+
+            let mut had_activity = false;
 
             if !stream_keys.is_empty() {
                 let mut cmd = redis::cmd("XREADGROUP");
@@ -325,6 +489,7 @@ impl EventAppCore {
                     cmd.query(&mut *conn);
 
                 if let Ok(Some(streams)) = result {
+                    had_activity = true;
                     for (stream_name, messages) in streams {
                         for (message_id, fields) in messages {
                             let event_type = if stream_name.starts_with("event:") && stream_name.ends_with(":stream") {
@@ -419,7 +584,32 @@ impl EventAppCore {
             } else {
                 std::thread::sleep(Duration::from_millis(block_timeout_ms as u64));
             }
+
+            if has_hooks {
+                Python::with_gil(|py| {
+                    Self::call_hooks(py, on_tick);
+                });
+
+                if !had_activity {
+                    let idle_time_ms = last_activity_time.elapsed().as_millis() as u64;
+                    if idle_time_ms > idle_threshold {
+                        Python::with_gil(|py| {
+                            Self::call_hooks(py, on_idle);
+                        });
+                    }
+                } else {
+                    last_activity_time = Instant::now();
+                }
+            }
         }
+
+        if let Some(handle) = subscriber_thread {
+            let _ = handle.join();
+        }
+
+        Python::with_gil(|py| {
+            Self::call_hooks(py, on_stop);
+        });
 
         Ok(())
     }
