@@ -47,7 +47,7 @@ def server_process(latencies, received_count, ready_event, done_event):
 
     ready_event.set()
     server.run()
-    done_event.wait()
+    done_event.wait(timeout=1)
 
 
 def client_process(image_data: bytes, count: int, ready_event: multiprocessing.Event):
