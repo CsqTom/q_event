@@ -94,7 +94,7 @@ def handle_stream_close(request: StreamCloseRequest) -> dict:
         if target:
             try:
                 client = EventClient(community=target)
-                info_result = client.call(f"{target}/info", {}, timeout=5.0)
+                info_result = client.call("info", {}, timeout=5.0)
                 print(f"[Server V3-1] Client info: {info_result}")
                 client.close()
             except Exception as e:
@@ -171,7 +171,7 @@ def stream_manager():
                 }
 
                 target = stream_info["target"]
-                client.send(f"{target}/video.frame", frame_data)
+                client.send("video.frame", frame_data)
 
                 if stream_info["frame_id"] % 30 == 0:
                     print(f"[Server V3-1] 发送帧到 {target}: frame_id={stream_info['frame_id']}")

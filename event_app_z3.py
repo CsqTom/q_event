@@ -74,7 +74,7 @@ def _cleanup_ipc(endpoint: str):
 
 def parse_url(url: str) -> Tuple[Optional[str], str]:
     """
-    Parse URL: [target]/topic
+    Parse URL: [target]/topic or topic
     
     Returns: (target, topic)
     
@@ -82,13 +82,14 @@ def parse_url(url: str) -> Tuple[Optional[str], str]:
         "127.0.0.1:5558/user.create"   -> ("127.0.0.1:5558", "user.create")
         "192.168.1.100:5558/user.get"  -> ("192.168.1.100:5558", "user.get")
         "/user.created"                -> (None, "user.created")
+        "video.frame"                  -> (None, "video.frame")
     """
     if url.startswith("/"):
         return None, url[1:]
     
     idx = url.find("/")
     if idx == -1:
-        raise ValueError(f"Invalid URL: {url}, missing topic")
+        return None, url
     
     target = url[:idx]
     topic = url[idx + 1:]
