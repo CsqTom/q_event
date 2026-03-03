@@ -5,14 +5,25 @@ description = "Event-driven application framework with Rust backend"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "cyclonedds>=0.10.5",
     "maturin>=1.12.4",
     "msgpack>=1.0.0",
     "msgpack-numpy>=0.4.8",
     "pip>=26.0.1",
     "pydantic>=2.12.5",
     "zmq>=0.0.0",
+    "q_stream @file:///E:/project/python/object-detection-server-new/tools/q_stream/target/wheels/q_stream-0.1.0-cp311-cp311-win_amd64.whl ; sys_platform=='win32'",
 ]
+
 
 [build-system]
 requires = ["maturin>=1.10.2"]
 build-backend = "maturin"
+
+[uv.tool]
+# 核心配置：缓存键，指定需要监控改动的文件
+cache-keys = [
+  { file = "pyproject.toml" }, # 监控pyproject.toml改动
+  { file = "Cargo.toml" },     # 监控rust目录下的Cargo.toml
+  { file = "**/*.rs" }         # 监控所有目录下的.rs文件（递归匹配）
+]
